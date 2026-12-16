@@ -1,0 +1,101 @@
+name: Build CHIMERA for Pocket
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pocket-wasm.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pocket-wasm
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Compile original CHIMERA Rust engine
+        run: cargo build --locked -p chimera-wasm --release --target wasm32-unknown-unknown
+      - name: Verify engine exports and a speech plan
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const bytes = fs.readFileSync('target/wasm32-unknown-unknown/release/chimera_wasm.wasm');
+          const module = await WebAssembly.compile(bytes);
+          if (WebAssembly.Module.imports(module).length) throw new Error('Unexpected WASM imports');
+          const x = (await WebAssembly.instantiate(module, {})).exports;
+          for (const key of ['chimera_alloc','chimera_free','chimera_call','chimera_result_ptr','chimera_result_len','engine_new','engine_render','engine_records','engine_schedule','engine_free']) {
+            if (typeof x[key] !== 'function') throw new Error('Missing export: ' + key);
+          }
+          if (x.chimera_layout_version() !== 1 || x.chimera_gesture_record_size() !== 272) throw new Error('Unexpected gesture ABI');
+          const enc = new TextEncoder(), dec = new TextDecoder();
+          function call(fn,args) {
+            const bytes = enc.encode(JSON.stringify({fn,...args}));
+            const p = x.chimera_alloc(bytes.length);
+            new Uint8Array(x.memory.buffer,p,bytes.length).set(bytes);
+            const status = x.chimera_call(p,bytes.length);
+            x.chimera_free(p,bytes.length);
+            const out = JSON.parse(dec.decode(new Uint8Array(x.memory.buffer,x.chimera_result_ptr(),x.chimera_result_len())));
+            if (status !== 0) throw new Error(JSON.stringify(out));
+            return out;
+          }
+          const phrases = call('g2pPhrases',{text:"Hello, I'm alive."});
+          const plan = call('planPhrases',{phrases,options:{body:{female:0,child:0},t0:0,rate:1,f0:130,englishSpeech:true}});
+          if (!Array.isArray(plan.gestures) || !plan.gestures.length || !(plan.end > 0)) throw new Error('No speech plan');
+          const keys = ['jaw','tbX','tbY','ttX','ttY','ttCurl','root','lipAp','lipProt','lipWidth','labiodental','velum','larynx','epilarynx','ventricular','lateral','dorsum','abduction','closure','breath','f0','vibrato'];
+          const h = x.engine_new(44100);
+          try {
+            const n = plan.gestures.length;
+            if (n > 4000) throw new Error('Too many gestures');
+            const ptr = x.engine_records(h);
+            const dv = new DataView(x.memory.buffer,ptr,n*272);
+            for (let i=0;i<n;i++) {
+              const g=plan.gestures[i],o=i*272;
+              const head=[g.t0,g.t1,g.rampIn,g.rampOut,g.strength,g.speed??NaN,g.releaseHold??NaN,g.tag??NaN];
+              head.forEach((v,j)=>dv.setFloat64(o+j*8,v,true));
+              keys.forEach((k,j)=>dv.setFloat64(o+64+j*8,g.targets[k]??NaN,true));
+              dv.setUint8(o+240,255);
+            }
+            const off=x.engine_schedule(h,n,0.03,1);
+            const frames=Math.ceil((off+plan.end+0.2)*44100);
+            let sum=0,peak=0;
+            for(let done=0;done<frames;) {
+              const count=Math.min(1024,frames-done);
+              const p=x.engine_render(h,count);
+              const pcm=new Float32Array(x.memory.buffer,p,count);
+              for(const s of pcm) {
+                if(!Number.isFinite(s))throw new Error('Non-finite audio sample');
+                sum+=s*s; peak=Math.max(peak,Math.abs(s));
+              }
+              done+=count;
+            }
+            const rms=Math.sqrt(sum/frames);
+            if(!(rms>1e-6))throw new Error('Engine rendered silence');
+            console.log(JSON.stringify({wasmBytes:bytes.length,gestures:n,seconds:frames/44100,rms,peak}));
+          } finally { x.engine_free(h); }
+          NODE
+      - name: Publish verified WASM to this fork
+        run: |
+          mkdir -p pocket
+          cp target/wasm32-unknown-unknown/release/chimera_wasm.wasm pocket/chimera.wasm
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pocket/chimera.wasm
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish verified CHIMERA WASM for Pocket"
+            git push origin HEAD:main
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chimera-wasm
+          path: |
+            pocket/chimera.wasm
+            LICENSE
