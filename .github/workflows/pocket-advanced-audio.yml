@@ -56,8 +56,8 @@ jobs:
           cp "$DIST/ort.wasm.min.mjs" ../package/ort.wasm.min.mjs
           cp "$DIST/ort-wasm-simd-threaded.mjs" ../package/
           cp "$DIST/ort-wasm-simd-threaded.wasm" ../package/
-          cp node_modules/onnxruntime-web/LICENSE ../package/licenses/onnxruntime-web-LICENSE.txt
-          if [ -f node_modules/onnxruntime-web/ThirdPartyNotices.txt ]; then cp node_modules/onnxruntime-web/ThirdPartyNotices.txt ../package/licenses/; fi
+          curl --retry 3 -fLsS https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/LICENSE -o ../package/licenses/onnxruntime-web-LICENSE.txt
+          curl --retry 3 -fLsS https://raw.githubusercontent.com/microsoft/onnxruntime/v1.22.0/ThirdPartyNotices.txt -o ../package/licenses/onnxruntime-web-ThirdPartyNotices.txt
       - name: Exercise both actual models in WASM and validate JS alignment
         run: |
           cat > build-js/test.mjs <<'EOF'
