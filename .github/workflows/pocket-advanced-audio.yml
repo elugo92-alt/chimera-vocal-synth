@@ -1,0 +1,149 @@
+name: Build Pocket advanced audio pack
+on:
+  push:
+    branches: [pocket-advanced-audio]
+    paths:
+      - '.github/workflows/pocket-advanced-audio.yml'
+      - 'pocket/advanced-source/**'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install CPU export dependencies
+        run: |
+          python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4 onnx==1.17.0 onnxruntime==1.20.1
+      - name: Fetch pinned upstream models and licenses
+        run: |
+          set -euxo pipefail
+          mkdir -p upstream package/licenses build-js
+          LA=https://raw.githubusercontent.com/schufo/lyrics-aligner/72be8a14b9126c201e0b8920513764c44ccd3f9e
+          BP=https://raw.githubusercontent.com/spotify/basic-pitch/9991303bba609a3b93089d13ec80d1d495083596
+          TS=https://raw.githubusercontent.com/spotify/basic-pitch-ts/2d498f82b61c71898edf0e8dd661b99076676c8b
+          curl --retry 3 -fLsS "$LA/model.py" -o upstream/model.py
+          curl --retry 3 -fLsS "$LA/model_parameters.pth" -o upstream/model_parameters.pth
+          curl --retry 3 -fLsS "$LA/files/phoneme2idx.pickle" -o upstream/phoneme2idx.pickle
+          curl --retry 3 -fLsS "$LA/LICENSE" -o package/licenses/lyrics-aligner-LICENSE.txt
+          curl --retry 3 -fLsS "$BP/basic_pitch/saved_models/icassp_2022/nmp.onnx" -o package/basic-pitch.onnx
+          echo '2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec  package/basic-pitch.onnx' | sha256sum -c
+          curl --retry 3 -fLsS "$BP/LICENSE" -o package/licenses/basic-pitch-LICENSE.txt
+          curl --retry 3 -fLsS "$BP/NOTICE" -o package/licenses/basic-pitch-NOTICE.txt
+          curl --retry 3 -fLsS "$TS/src/toMidi.ts" -o build-js/toMidi.ts
+          curl --retry 3 -fLsS "$TS/LICENSE" -o package/licenses/basic-pitch-ts-LICENSE.txt
+          curl --retry 3 -fLsS "$TS/NOTICE" -o package/licenses/basic-pitch-ts-NOTICE.txt || true
+          cp pocket/advanced-source/advanced-analysis.ts build-js/
+      - name: Export and compare lyrics scoring model
+        run: python pocket/advanced-source/export_aligner.py upstream package
+      - name: Bundle standalone browser runtime and adapter
+        run: |
+          cd build-js
+          npm init -y
+          npm install --no-audit --no-fund esbuild@0.25.5 @tonejs/midi@2.0.28 onnxruntime-web@1.22.0
+          npx esbuild advanced-analysis.ts --bundle --tree-shaking=true --format=esm --platform=browser --target=es2022 --minify --legal-comments=linked --outfile=../package/advanced-analysis.mjs
+          DIST=node_modules/onnxruntime-web/dist
+          ls -lh "$DIST"
+          cp "$DIST/ort.wasm.min.mjs" ../package/ort.wasm.min.mjs
+          cp "$DIST/ort-wasm-simd-threaded.mjs" ../package/
+          cp "$DIST/ort-wasm-simd-threaded.wasm" ../package/
+          cp node_modules/onnxruntime-web/LICENSE ../package/licenses/onnxruntime-web-LICENSE.txt
+          if [ -f node_modules/onnxruntime-web/ThirdPartyNotices.txt ]; then cp node_modules/onnxruntime-web/ThirdPartyNotices.txt ../package/licenses/; fi
+      - name: Exercise both actual models in WASM and validate JS alignment
+        run: |
+          cat > build-js/test.mjs <<'EOF'
+          import * as ort from 'onnxruntime-web/wasm';
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {createAdvancedAnalysis,monotonePath,magnitudeSpectrogram} from '../package/advanced-analysis.mjs';
+          ort.env.wasm.numThreads=1;
+          const bytes=n=>fs.readFileSync('../package/'+n);
+          const map=JSON.parse(bytes('phoneme2idx.json'));
+          const fixture=JSON.parse(bytes('aligner-test-fixture.json'));
+          const session=await ort.InferenceSession.create(new Uint8Array(bytes('lyrics-aligner.onnx')),{executionProviders:['wasm']});
+          const a=await session.run({spectrogram:new ort.Tensor('float32',Float32Array.from(fixture.spectrogram),[fixture.frames,257]),phoneme_ids:new ort.Tensor('int64',BigInt64Array.from(fixture.phoneme_ids,BigInt),[fixture.phones])});
+          assert.deepEqual(a.scores.dims,[fixture.frames,fixture.phones]);
+          let maxdiff=0;
+          for(let i=0;i<a.scores.data.length;i++){
+            const diff=Math.abs(a.scores.data[i]-fixture.scores[i]);
+            assert.ok(Number.isFinite(diff)&&diff<=0.003+0.0005*Math.abs(fixture.scores[i]),'WASM score mismatch '+i+' '+diff);
+            maxdiff=Math.max(maxdiff,diff);
+          }
+          console.log('PASS: WASM pretrained neural scorer vs PyTorch, max difference',maxdiff);
+          await session.release();
+          assert.deepEqual(Array.from(monotonePath([4,0,4,0,0,4,0,4],4,2)),[0,.032]);
+          const sine=Float32Array.from({length:44100},(_,i)=>.25*Math.sin(2*Math.PI*440*i/22050));
+          const spec=magnitudeSpectrogram(sine);
+          assert.ok(spec.frames>0&&spec.data.every(Number.isFinite));
+          const api=await createAdvancedAnalysis(ort,{alignerBytes:bytes('lyrics-aligner.onnx'),pitchBytes:bytes('basic-pitch.onnx'),phonemeMap:map});
+          const notes=await api.detectMelody(sine,22050);
+          assert.ok(notes.length>0&&notes.some(n=>Math.abs(n.pitchMidi-69)<=1),'A4 not detected');
+          assert.ok(notes.every(n=>Number.isFinite(n.start)&&Number.isFinite(n.end)&&n.end>n.start));
+          console.log('PASS: Basic Pitch detects synthetic A4 and durations',JSON.stringify(notes.slice(0,3)));
+          const p=Object.keys(map).find(x=>x==='AH')||Object.keys(map).find(x=>/^[A-Z]+$/.test(x));
+          const aligned=await api.alignLyrics(sine,22050,'a',()=>[p]);
+          assert.ok(aligned.words.length===1&&aligned.words[0].end>aligned.words[0].start);
+          console.log('PASS: complete alignment path with actual model (synthetic audio, not a singing accuracy test)');
+          await api.release();
+          EOF
+          cd build-js
+          node test.mjs
+      - name: Write package instructions and checksums
+        run: |
+          rm package/aligner-test-fixture.json
+          cat > package/README.txt <<'EOF'
+          CHIMERA POCKET ADVANCED ANALYSIS PACK
+          This pack does not contain or replace CHIMERA, Whisper, or your pronunciation dictionary.
+          Basic Pitch: Spotify v0.4.0 pretrained model and official TypeScript postprocessing.
+          Lyrics Aligner: Schufo pretrained singing alignment model, converted to ONNX for the neural scoring layers only.
+          Audio/text alignment uses the upstream monotonic DTW algorithm (stay or advance, no skipped phones).
+          It does not include the original network's vocal separation output. Use an isolated vocal for best results.
+          The build checks actual numerical neural scores against PyTorch and runs both models using WASM.
+          These synthetic smoke tests do not establish lyric or melody accuracy on recordings or Pocket compatibility.
+
+          Import as binary files with no MIME restrictions. Persist by filename in IndexedDB and create Blob URLs only after retrieval.
+          Import ort.wasm.min.mjs and advanced-analysis.mjs using Blob URLs; do not use external fetch or npm imports.
+          Set ort.env.wasm.numThreads=1; ort.env.wasm.proxy=false;
+          Set ort.env.wasm.wasmPaths={mjs: <Blob URL of ort-wasm-simd-threaded.mjs>, wasm: <Blob URL of ort-wasm-simd-threaded.wasm>}.
+          Keep Blob URLs alive until sessions are released. Use a separate ONNX runtime from Whisper.
+          Call createAdvancedAnalysis(ort,{alignerBytes,pitchBytes,phonemeMap}) with binary buffers and parsed phoneme2idx.json.
+          Pass mono Float32Array PCM, original sample rate, lyrics, and a callback looking up CMU ARPAbet pronunciations:
+            await api.alignLyrics(samples,sampleRate,lyrics,word=>dictionaryLookup(word),{offset:regionStartSeconds})
+            await api.detectMelody(samples,sampleRate,{offset:regionStartSeconds,onProgress,isCancelled})
+          Both functions return absolute timestamps in seconds when offset is provided.
+          Use Whisper to transcribe and anchor approximate phrase boundaries; align each matching phrase independently.
+          Do not force misrecognized lyrics across unrelated audio. Do not equate all polyphonic note candidates with vocals.
+          Use confidence-aware melody selection, preserve held vowels across note changes, and keep consonants in their timed slots.
+          Use standard CHIMERA scoring API and real waveform playback only.
+          Upstream: https://github.com/schufo/lyrics-aligner (72be8a14b9126c201e0b8920513764c44ccd3f9e)
+          Upstream: https://github.com/spotify/basic-pitch (9991303bba609a3b93089d13ec80d1d495083596)
+          Upstream: https://github.com/spotify/basic-pitch-ts (2d498f82b61c71898edf0e8dd661b99076676c8b)
+          Runtime: onnxruntime-web 1.22.0. Licenses are included.
+          EOF
+          (cd package && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+          (cd package && zip -9 -r ../pocket-advanced-audio.zip .)
+          ls -lh pocket-advanced-audio.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocket-advanced-audio
+          path: pocket-advanced-audio.zip
+          retention-days: 30
+      - name: Publish verified ZIP on dedicated branch only
+        run: |
+          test "$GITHUB_REF_NAME" = pocket-advanced-audio
+          mkdir -p pocket
+          mv pocket-advanced-audio.zip pocket/advanced-audio.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pocket/advanced-audio.zip
+          git commit -m "Publish verified Pocket advanced analysis bundle"
+          git push origin HEAD:pocket-advanced-audio
